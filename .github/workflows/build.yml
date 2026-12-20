@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,7 +20,10 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Tulis project Android (Gradle + Manifest)
+      # ------------------------------------------------------------------
+      # Project Android: Gradle + Manifest
+      # ------------------------------------------------------------------
+      - name: Tulis project Android
         run: |
           mkdir -p proj/app/src/main/java/com/vizko/rec proj/rust/src
 
@@ -39,16 +45,22 @@ jobs:
 
           cat > proj/app/build.gradle <<'EOF'
           plugins { id 'com.android.application' }
+
           android {
               namespace 'com.vizko.rec'
               compileSdk 34
+
               defaultConfig {
                   applicationId 'com.vizko.rec'
                   minSdk 29
                   targetSdk 34
-                  versionCode 2
-                  versionName '2.0'
+                  versionCode 3
+                  versionName '3.0'
+                  ndk { abiFilters 'arm64-v8a' }
               }
+
+              lint { checkReleaseBuilds false }
+
               buildTypes {
                   release {
                       minifyEnabled false
@@ -66,25 +78,31 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
               <application
+                  android:allowBackup="false"
                   android:label="Vizko Rec"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
-                  <service
-                      android:name=".RecService"
-                      android:exported="false"
-                      android:foregroundServiceType="mediaProjection|microphone" />
+
                   <activity
                       android:name=".CaptureActivity"
                       android:exported="false"
                       android:excludeFromRecents="true"
                       android:taskAffinity=""
                       android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+                  <service
+                      android:name=".RecService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|microphone" />
+
                   <service
                       android:name=".RecTile"
                       android:exported="true"
@@ -99,15 +117,20 @@ jobs:
           </manifest>
           EOF
 
-      - name: Tulis kode Java (UI tipis, tanpa logika berat)
+      # ------------------------------------------------------------------
+      # Java: hanya UI, izin, dan pengambilan audio. Logika ada di Rust.
+      # ------------------------------------------------------------------
+      - name: Tulis kode Java
         run: |
           cat > proj/app/src/main/java/com/vizko/rec/Native.java <<'EOF'
           package com.vizko.rec;
 
           import android.view.Surface;
 
-          public class Native {
+          /** Jembatan ke libvizkorec.so (Rust). */
+          public final class Native {
               static { System.loadLibrary("vizkorec"); }
+
               public static native void init(String dir);
               public static native String getConfig();
               public static native void setConfig(String text);
@@ -116,6 +139,8 @@ jobs:
               public static native void pushAudio(byte[] data, int len, long ptsUs);
               public static native String stats();
               public static native void stop();
+
+              private Native() { }
           }
           EOF
 
@@ -123,31 +148,393 @@ jobs:
           package com.vizko.rec;
 
           import android.content.Context;
+          import java.util.HashMap;
+          import java.util.Map;
 
-          public class Cfg {
-              static boolean inited = false;
+          /** Cache tipis untuk pengaturan yang disimpan dan divalidasi di Rust. */
+          final class Cfg {
+              private static final Map<String, String> MAP = new HashMap<>();
+              private static boolean inited;
+
+              private Cfg() { }
 
               static synchronized void init(Context c) {
-                  if (!inited) {
-                      Native.init(c.getFilesDir().getAbsolutePath());
-                      inited = true;
+                  if (inited) return;
+                  Native.init(c.getFilesDir().getAbsolutePath());
+                  inited = true;
+                  reload();
+              }
+
+              private static void reload() {
+                  MAP.clear();
+                  for (String line : Native.getConfig().split("\n")) {
+                      int i = line.indexOf('=');
+                      if (i > 0) MAP.put(line.substring(0, i), line.substring(i + 1));
                   }
               }
 
-              static String get(String k) {
-                  for (String line : Native.getConfig().split("\n")) {
-                      int i = line.indexOf('=');
-                      if (i > 0 && line.substring(0, i).equals(k)) return line.substring(i + 1);
-                  }
-                  return "";
+              static synchronized String get(String k) {
+                  String v = MAP.get(k);
+                  return v == null ? "" : v;
               }
 
               static int geti(String k, int d) {
                   try { return Integer.parseInt(get(k).trim()); } catch (Exception e) { return d; }
               }
 
-              static void set(String k, String v) {
+              static synchronized void set(String k, String v) {
                   Native.setConfig(k + "=" + v.replace("\n", "").replace("\r", "") + "\n");
+                  reload();
+              }
+          }
+          EOF
+
+          cat > proj/app/src/main/java/com/vizko/rec/AudioCap.java <<'EOF'
+          package com.vizko.rec;
+
+          import android.Manifest;
+          import android.content.Context;
+          import android.content.pm.PackageManager;
+          import android.media.AudioAttributes;
+          import android.media.AudioFormat;
+          import android.media.AudioPlaybackCaptureConfiguration;
+          import android.media.AudioRecord;
+          import android.media.MediaRecorder;
+          import android.media.projection.MediaProjection;
+          import android.os.Process;
+
+          /** Membaca PCM (mic atau suara internal) lalu menyerahkannya ke encoder AAC di Rust. */
+          final class AudioCap {
+              private final AudioRecord rec;
+              private final int rate;
+              private final int frameBytes;
+              private volatile boolean run;
+              private Thread thread;
+
+              private AudioCap(AudioRecord rec, int rate, int channels) {
+                  this.rec = rec;
+                  this.rate = rate;
+                  this.frameBytes = channels * 2;
+              }
+
+              /** @return null jika audio mati, izin belum ada, atau perangkat menolak. */
+              static AudioCap create(Context ctx, MediaProjection mp, String mode) {
+                  if ("off".equals(mode)) return null;
+                  if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) return null;
+                  try {
+                      int rate = Cfg.geti("arate", 44100);
+                      int ch = Cfg.geti("ach", 2);
+                      int mask = ch == 1 ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO;
+                      int min = AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
+                      if (min <= 0) return null;
+
+                      AudioRecord.Builder b = new AudioRecord.Builder()
+                              .setAudioFormat(new AudioFormat.Builder()
+                                      .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                      .setSampleRate(rate)
+                                      .setChannelMask(mask)
+                                      .build())
+                              .setBufferSizeInBytes(Math.max(min * 2, rate * ch));
+                      if ("internal".equals(mode)) {
+                          b.setAudioPlaybackCaptureConfig(
+                                  new AudioPlaybackCaptureConfiguration.Builder(mp)
+                                          .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                                          .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                                          .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                                          .build());
+                      } else {
+                          b.setAudioSource(MediaRecorder.AudioSource.MIC);
+                      }
+                      AudioRecord r = b.build();
+                      if (r.getState() != AudioRecord.STATE_INITIALIZED) {
+                          r.release();
+                          return null;
+                      }
+                      return new AudioCap(r, rate, ch);
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              void start() {
+                  run = true;
+                  thread = new Thread(this::loop, "audio-cap");
+                  thread.start();
+              }
+
+              /** Dipanggil kalau encoder gagal start sebelum start() dipakai. */
+              void discard() { rec.release(); }
+
+              void stop() {
+                  run = false;
+                  try { if (thread != null) thread.join(1500); } catch (InterruptedException e) { }
+                  thread = null;
+              }
+
+              private void loop() {
+                  Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                  byte[] buf = new byte[(rate / 10) * frameBytes]; // 100 ms per baca
+                  boolean first = true;
+                  try {
+                      rec.startRecording();
+                      while (run) {
+                          int n = rec.read(buf, 0, buf.length);
+                          if (n < 0) break;
+                          if (n == 0) continue;
+                          long pts = 0;
+                          if (first) {
+                              pts = System.nanoTime() / 1000 - (long) (n / frameBytes) * 1_000_000L / rate;
+                              first = false;
+                          }
+                          Native.pushAudio(buf, n, pts);
+                      }
+                  } catch (Exception e) {
+                      // berhenti diam-diam, video tetap tersimpan
+                  }
+                  try { rec.stop(); } catch (Exception e) { }
+                  rec.release();
+              }
+          }
+          EOF
+
+          cat > proj/app/src/main/java/com/vizko/rec/RecService.java <<'EOF'
+          package com.vizko.rec;
+
+          import android.Manifest;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.ComponentName;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.drawable.Icon;
+          import android.hardware.display.DisplayManager;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.MediaStore;
+          import android.service.quicksettings.TileService;
+          import android.util.DisplayMetrics;
+          import android.view.Surface;
+          import android.view.WindowManager;
+          import android.widget.Toast;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public class RecService extends Service {
+              static volatile boolean running;
+              static volatile boolean pending;
+
+              static boolean active() { return running || pending; }
+
+              static void launch(Context c, int code, Intent data) {
+                  c.startForegroundService(new Intent(c, RecService.class)
+                          .putExtra("code", code)
+                          .putExtra("data", data));
+              }
+
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private MediaProjection mp;
+              private VirtualDisplay vd;
+              private ParcelFileDescriptor pfd;
+              private Uri uri;
+              private AudioCap audio;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public int onStartCommand(Intent in, int flags, int startId) {
+                  Cfg.init(this);
+                  if (in == null || "STOP".equals(in.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  if (active()) return START_NOT_STICKY;
+
+                  startForeground(1, notification(), foregroundType());
+                  try {
+                      MediaProjectionManager m =
+                              (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                      mp = m.getMediaProjection(in.getIntExtra("code", 0),
+                              (Intent) in.getParcelableExtra("data"));
+                      mp.registerCallback(new MediaProjection.Callback() {
+                          @Override public void onStop() { stopSelf(); }
+                      }, null);
+
+                      int countdown = Cfg.geti("countdown", 0);
+                      if (countdown > 0) {
+                          pending = true;
+                          refreshTile();
+                          h.postDelayed(this::beginRecord, countdown * 1000L);
+                      } else {
+                          beginRecord();
+                      }
+                  } catch (Exception e) {
+                      fail(e);
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              private Notification notification() {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(
+                          new NotificationChannel("rec", "Rec", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent stop = PendingIntent.getService(this, 0,
+                          new Intent(this, RecService.class).setAction("STOP"),
+                          PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Builder(this, "rec")
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .setContentTitle("Merekam layar")
+                          .addAction(new Notification.Action.Builder(
+                                  Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                                  "Stop", stop).build())
+                          .build();
+              }
+
+              private int foregroundType() {
+                  int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+                  if (Build.VERSION.SDK_INT >= 30 && "mic".equals(Cfg.get("audio"))
+                          && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          == PackageManager.PERMISSION_GRANTED) {
+                      type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                  }
+                  return type;
+              }
+
+              private void refreshTile() {
+                  TileService.requestListeningState(this, new ComponentName(this, RecTile.class));
+              }
+
+              private void fail(Exception e) {
+                  Toast.makeText(this, "Gagal rekam: " + e, Toast.LENGTH_LONG).show();
+                  if (uri != null && !running) {
+                      try { getContentResolver().delete(uri, null, null); } catch (Exception x) { }
+                  }
+                  stopSelf();
+              }
+
+              private void beginRecord() {
+                  pending = false;
+                  if (mp == null) return;
+                  try {
+                      DisplayMetrics dm = new DisplayMetrics();
+                      ((WindowManager) getSystemService(WINDOW_SERVICE))
+                              .getDefaultDisplay().getRealMetrics(dm);
+                      String[] wh = Native.calcSize(dm.widthPixels, dm.heightPixels).split(",");
+                      int w = Integer.parseInt(wh[0]);
+                      int hh = Integer.parseInt(wh[1]);
+
+                      openOutput();
+                      audio = AudioCap.create(this, mp, Cfg.get("audio"));
+
+                      Surface sf = Native.start(pfd.getFd(), w, hh, audio != null);
+                      if (sf == null) {
+                          if (audio != null) { audio.discard(); audio = null; }
+                          throw new RuntimeException("encoder gagal (cek codec/bitrate)");
+                      }
+                      vd = mp.createVirtualDisplay("rec", w, hh, dm.densityDpi,
+                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, sf, null, null);
+                      running = true;
+                      if (audio != null) audio.start();
+                      refreshTile();
+                  } catch (Exception e) {
+                      fail(e);
+                  }
+              }
+
+              private void openOutput() throws Exception {
+                  String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                  ContentValues cv = new ContentValues();
+                  cv.put(MediaStore.Video.Media.DISPLAY_NAME, Cfg.get("prefix") + "_" + stamp + ".mp4");
+                  cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                  cv.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/" + Cfg.get("folder"));
+                  uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
+                  pfd = getContentResolver().openFileDescriptor(uri, "rw");
+              }
+
+              @Override
+              public void onDestroy() {
+                  h.removeCallbacksAndMessages(null);
+                  running = false;
+                  pending = false;
+                  if (audio != null) { audio.stop(); audio = null; }
+                  if (vd != null) { vd.release(); vd = null; }
+                  Native.stop();
+                  if (mp != null) { MediaProjection p = mp; mp = null; p.stop(); }
+                  try { if (pfd != null) pfd.close(); } catch (Exception e) { }
+                  refreshTile();
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+          cat > proj/app/src/main/java/com/vizko/rec/RecTile.java <<'EOF'
+          package com.vizko.rec;
+
+          import android.app.PendingIntent;
+          import android.content.Intent;
+          import android.os.Build;
+          import android.service.quicksettings.Tile;
+          import android.service.quicksettings.TileService;
+
+          public class RecTile extends TileService {
+              @Override public void onStartListening() {
+                  Tile t = getQsTile();
+                  if (t == null) return;
+                  boolean on = RecService.active();
+                  t.setState(on ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+                  t.setLabel(on ? "Stop Rec" : "Rec");
+                  t.updateTile();
+              }
+
+              @Override public void onClick() {
+                  if (RecService.active()) {
+                      stopService(new Intent(this, RecService.class));
+                      return;
+                  }
+                  Intent i = new Intent(this, CaptureActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startActivityAndCollapse(PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE));
+                  } else {
+                      startActivityAndCollapse(i);
+                  }
+              }
+          }
+          EOF
+
+          cat > proj/app/src/main/java/com/vizko/rec/CaptureActivity.java <<'EOF'
+          package com.vizko.rec;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Bundle;
+
+          /** Activity transparan: hanya meminta izin rekam layar dari tile, lalu menutup diri. */
+          public class CaptureActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  Cfg.init(this);
+                  MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                  startActivityForResult(m.createScreenCaptureIntent(), 100);
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 100 && res == RESULT_OK) RecService.launch(this, res, data);
+                  finish();
               }
           }
           EOF
@@ -159,6 +546,7 @@ jobs:
           import android.app.Activity;
           import android.content.Intent;
           import android.content.pm.PackageManager;
+          import android.graphics.Typeface;
           import android.media.projection.MediaProjectionManager;
           import android.os.Build;
           import android.os.Bundle;
@@ -166,7 +554,6 @@ jobs:
           import android.os.Looper;
           import android.text.Editable;
           import android.text.TextWatcher;
-          import android.graphics.Typeface;
           import android.view.View;
           import android.widget.AdapterView;
           import android.widget.ArrayAdapter;
@@ -180,28 +567,28 @@ jobs:
           import java.util.Locale;
 
           public class MainActivity extends Activity {
-              Button btn;
-              TextView status;
-              LinearLayout root;
-              Handler h = new Handler(Looper.getMainLooper());
-              Runnable tick = new Runnable() {
+              private Button btn;
+              private TextView status;
+              private LinearLayout root;
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private final Runnable tick = new Runnable() {
                   @Override public void run() {
                       refresh();
                       h.postDelayed(this, 1000);
                   }
               };
 
-              int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+              private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
 
               @Override
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   Cfg.init(this);
+
                   ScrollView sv = new ScrollView(this);
                   root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
-                  int p = dp(16);
-                  root.setPadding(p, p + dp(24), p, p + dp(24));
+                  root.setPadding(dp(16), dp(40), dp(16), dp(40));
                   sv.addView(root);
                   setContentView(sv);
 
@@ -213,9 +600,12 @@ jobs:
                   note("Pengaturan dipakai saat mulai rekam berikutnya. Tombol Rec juga ada di Quick Settings.");
 
                   header("Video");
+                  choice("perf", "Mode performa",
+                          new String[]{"eco", "normal"},
+                          new String[]{"Ringan (prioritas rendah)", "Normal"});
                   choice("shortside", "Resolusi (sisi pendek)",
-                          new String[]{"0", "1080", "720", "480", "360"},
-                          new String[]{"Asli layar", "1080p", "720p", "480p", "360p"});
+                          new String[]{"0", "1080", "720", "540", "480", "360"},
+                          new String[]{"Asli layar", "1080p", "720p", "540p", "480p", "360p"});
                   seek("fps", "FPS", 10, 60, 5, "fps");
                   seek("vkbps", "Bitrate video", 500, 30000, 500, "kbps");
                   choice("vmode", "Mode bitrate",
@@ -261,32 +651,25 @@ jobs:
                   });
               }
 
-              void header(String s) {
+              // ---- pembangun UI ----
+
+              private TextView label(String s, int size, int top) {
                   TextView t = new TextView(this);
                   t.setText(s);
-                  t.setTextSize(20);
-                  t.setTypeface(Typeface.DEFAULT_BOLD);
-                  t.setPadding(0, dp(28), 0, 0);
+                  t.setTextSize(size);
+                  t.setPadding(0, dp(top), 0, 0);
                   root.addView(t);
+                  return t;
               }
 
-              void note(String s) {
-                  TextView t = new TextView(this);
-                  t.setText(s);
-                  t.setTextSize(12);
-                  t.setPadding(0, dp(4), 0, 0);
-                  root.addView(t);
+              private void header(String s) {
+                  label(s, 20, 28).setTypeface(Typeface.DEFAULT_BOLD);
               }
 
-              void label(String s) {
-                  TextView t = new TextView(this);
-                  t.setText(s);
-                  t.setPadding(0, dp(14), 0, 0);
-                  root.addView(t);
-              }
+              private void note(String s) { label(s, 12, 4); }
 
-              void choice(final String key, String label, final String[] vals, String[] names) {
-                  label(label);
+              private void choice(final String key, String title, final String[] vals, String[] names) {
+                  label(title, 14, 14);
                   Spinner s = new Spinner(this);
                   s.setAdapter(new ArrayAdapter<String>(this,
                           android.R.layout.simple_spinner_dropdown_item, names));
@@ -297,42 +680,38 @@ jobs:
                   s.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
                       @Override
                       public void onItemSelected(AdapterView<?> a, View v, int pos, long id) {
-                          if (!vals[pos].equals(Cfg.get(key))) {
-                              Cfg.set(key, vals[pos]);
-                              if (key.equals("audio") && !vals[pos].equals("off")) askMic();
-                          }
+                          if (vals[pos].equals(Cfg.get(key))) return;
+                          Cfg.set(key, vals[pos]);
+                          if (key.equals("audio") && !vals[pos].equals("off")) askMic();
                       }
                       @Override public void onNothingSelected(AdapterView<?> a) { }
                   });
                   root.addView(s);
               }
 
-              void seek(final String key, final String label, final int min, int max,
-                        final int step, final String unit) {
-                  final TextView t = new TextView(this);
-                  t.setPadding(0, dp(14), 0, 0);
-                  root.addView(t);
+              private void seek(final String key, final String title, final int min, int max,
+                                final int step, final String unit) {
+                  final TextView t = label("", 14, 14);
                   SeekBar sb = new SeekBar(this);
                   sb.setMax((max - min) / step);
                   int cur = Cfg.geti(key, min);
                   sb.setProgress((cur - min) / step);
-                  t.setText(label + ": " + cur + " " + unit);
+                  t.setText(title + ": " + cur + " " + unit);
                   sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                       @Override
                       public void onProgressChanged(SeekBar s, int pr, boolean u) {
-                          t.setText(label + ": " + (min + pr * step) + " " + unit);
+                          t.setText(title + ": " + (min + pr * step) + " " + unit);
                       }
                       @Override public void onStartTrackingTouch(SeekBar s) { }
-                      @Override
-                      public void onStopTrackingTouch(SeekBar s) {
+                      @Override public void onStopTrackingTouch(SeekBar s) {
                           Cfg.set(key, "" + (min + s.getProgress() * step));
                       }
                   });
                   root.addView(sb);
               }
 
-              void text(final String key, String label) {
-                  label(label);
+              private void text(final String key, String title) {
+                  label(title, 14, 14);
                   EditText e = new EditText(this);
                   e.setSingleLine(true);
                   e.setText(Cfg.get(key));
@@ -344,26 +723,20 @@ jobs:
                   root.addView(e);
               }
 
-              void askMic() {
+              // ---- siklus hidup ----
+
+              private void askMic() {
                   if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                           != PackageManager.PERMISSION_GRANTED) {
                       requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 2);
                   }
               }
 
-              @Override
-              protected void onResume() {
-                  super.onResume();
-                  h.post(tick);
-              }
+              @Override protected void onResume() { super.onResume(); h.post(tick); }
 
-              @Override
-              protected void onPause() {
-                  super.onPause();
-                  h.removeCallbacks(tick);
-              }
+              @Override protected void onPause() { super.onPause(); h.removeCallbacks(tick); }
 
-              void refresh() {
+              private void refresh() {
                   btn.setText(RecService.active() ? "STOP" : "REC");
                   if (RecService.running) {
                       try {
@@ -383,337 +756,22 @@ jobs:
               @Override
               protected void onActivityResult(int req, int res, Intent data) {
                   if (req == 100 && res == RESULT_OK) {
-                      Intent i = new Intent(this, RecService.class);
-                      i.putExtra("code", res);
-                      i.putExtra("data", data);
-                      startForegroundService(i);
+                      RecService.launch(this, res, data);
                       h.postDelayed(this::refresh, 700);
                   }
               }
           }
           EOF
 
-          cat > proj/app/src/main/java/com/vizko/rec/RecService.java <<'EOF'
-          package com.vizko.rec;
-
-          import android.Manifest;
-          import android.app.Notification;
-          import android.app.NotificationChannel;
-          import android.app.NotificationManager;
-          import android.app.PendingIntent;
-          import android.app.Service;
-          import android.content.ComponentName;
-          import android.content.ContentValues;
-          import android.content.Intent;
-          import android.content.pm.PackageManager;
-          import android.content.pm.ServiceInfo;
-          import android.graphics.drawable.Icon;
-          import android.hardware.display.DisplayManager;
-          import android.hardware.display.VirtualDisplay;
-          import android.media.AudioAttributes;
-          import android.media.AudioFormat;
-          import android.media.AudioPlaybackCaptureConfiguration;
-          import android.media.AudioRecord;
-          import android.media.MediaRecorder;
-          import android.media.projection.MediaProjection;
-          import android.media.projection.MediaProjectionManager;
-          import android.net.Uri;
-          import android.os.Build;
-          import android.os.Handler;
-          import android.os.IBinder;
-          import android.os.Looper;
-          import android.os.ParcelFileDescriptor;
-          import android.provider.MediaStore;
-          import android.service.quicksettings.TileService;
-          import android.util.DisplayMetrics;
-          import android.view.Surface;
-          import android.view.WindowManager;
-          import android.widget.Toast;
-          import java.text.SimpleDateFormat;
-          import java.util.Date;
-          import java.util.Locale;
-
-          public class RecService extends Service {
-              static volatile boolean running = false;
-              static volatile boolean pending = false;
-              static boolean active() { return running || pending; }
-
-              MediaProjection mp;
-              VirtualDisplay vd;
-              ParcelFileDescriptor pfd;
-              Uri uri;
-              Thread audioThread;
-              volatile boolean audioRun = false;
-              Handler h = new Handler(Looper.getMainLooper());
-
-              @Override
-              public IBinder onBind(Intent i) { return null; }
-
-              void tile() {
-                  TileService.requestListeningState(this, new ComponentName(this, RecTile.class));
-              }
-
-              @Override
-              public int onStartCommand(Intent in, int flags, int startId) {
-                  Cfg.init(this);
-                  if (in == null || "STOP".equals(in.getAction())) {
-                      stopSelf();
-                      return START_NOT_STICKY;
-                  }
-                  if (active()) return START_NOT_STICKY;
-
-                  NotificationManager nm = getSystemService(NotificationManager.class);
-                  nm.createNotificationChannel(
-                          new NotificationChannel("rec", "Rec", NotificationManager.IMPORTANCE_LOW));
-                  Intent s = new Intent(this, RecService.class).setAction("STOP");
-                  PendingIntent pi = PendingIntent.getService(this, 0, s, PendingIntent.FLAG_IMMUTABLE);
-                  Notification n = new Notification.Builder(this, "rec")
-                          .setSmallIcon(android.R.drawable.ic_media_play)
-                          .setContentTitle("Merekam layar")
-                          .addAction(new Notification.Action.Builder(
-                                  Icon.createWithResource(this, android.R.drawable.ic_media_pause),
-                                  "Stop", pi).build())
-                          .build();
-
-                  int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
-                  if (Build.VERSION.SDK_INT >= 30 && "mic".equals(Cfg.get("audio"))
-                          && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                          == PackageManager.PERMISSION_GRANTED) {
-                      type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-                  }
-                  startForeground(1, n, type);
-
-                  try {
-                      MediaProjectionManager m =
-                              (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-                      mp = m.getMediaProjection(in.getIntExtra("code", 0),
-                              (Intent) in.getParcelableExtra("data"));
-                      mp.registerCallback(new MediaProjection.Callback() {
-                          @Override public void onStop() { stopSelf(); }
-                      }, null);
-                      int cd = Cfg.geti("countdown", 0);
-                      if (cd > 0) {
-                          pending = true;
-                          tile();
-                          h.postDelayed(this::beginRecord, cd * 1000L);
-                      } else {
-                          beginRecord();
-                      }
-                  } catch (Exception e) {
-                      fail(e);
-                  }
-                  return START_NOT_STICKY;
-              }
-
-              void fail(Exception e) {
-                  Toast.makeText(this, "Gagal rekam: " + e, Toast.LENGTH_LONG).show();
-                  if (uri != null && !running) {
-                      try { getContentResolver().delete(uri, null, null); } catch (Exception x) { }
-                  }
-                  stopSelf();
-              }
-
-              AudioRecord makeAudio(String mode) {
-                  try {
-                      final int rate = Cfg.geti("arate", 44100);
-                      final int chn = Cfg.geti("ach", 2);
-                      int mask = chn == 1 ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO;
-                      int min = AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
-                      if (min <= 0) return null;
-                      int buf = Math.max(min * 2, rate * chn * 2 / 5);
-                      AudioFormat af = new AudioFormat.Builder()
-                              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                              .setSampleRate(rate)
-                              .setChannelMask(mask)
-                              .build();
-                      AudioRecord.Builder b = new AudioRecord.Builder()
-                              .setAudioFormat(af)
-                              .setBufferSizeInBytes(buf);
-                      if ("internal".equals(mode)) {
-                          AudioPlaybackCaptureConfiguration c =
-                                  new AudioPlaybackCaptureConfiguration.Builder(mp)
-                                          .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                                          .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                                          .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                                          .build();
-                          b.setAudioPlaybackCaptureConfig(c);
-                      } else {
-                          b.setAudioSource(MediaRecorder.AudioSource.MIC);
-                      }
-                      AudioRecord r = b.build();
-                      if (r.getState() != AudioRecord.STATE_INITIALIZED) {
-                          r.release();
-                          return null;
-                      }
-                      return r;
-                  } catch (Exception e) {
-                      return null;
-                  }
-              }
-
-              void startAudio(final AudioRecord ar) {
-                  final int rate = Cfg.geti("arate", 44100);
-                  final int frameBytes = Cfg.geti("ach", 2) * 2;
-                  audioRun = true;
-                  audioThread = new Thread(() -> {
-                      byte[] b = new byte[4096];
-                      boolean first = true;
-                      try {
-                          ar.startRecording();
-                          while (audioRun) {
-                              int n = ar.read(b, 0, b.length);
-                              if (n < 0) break;
-                              if (n == 0) continue;
-                              long pts = 0;
-                              if (first) {
-                                  pts = System.nanoTime() / 1000
-                                          - (long) (n / frameBytes) * 1000000L / rate;
-                                  first = false;
-                              }
-                              Native.pushAudio(b, n, pts);
-                          }
-                      } catch (Exception e) {
-                      }
-                      try { ar.stop(); } catch (Exception e) { }
-                      ar.release();
-                  });
-                  audioThread.start();
-              }
-
-              void beginRecord() {
-                  pending = false;
-                  if (mp == null) return;
-                  try {
-                      DisplayMetrics dm = new DisplayMetrics();
-                      ((WindowManager) getSystemService(WINDOW_SERVICE))
-                              .getDefaultDisplay().getRealMetrics(dm);
-                      String[] wh = Native.calcSize(dm.widthPixels, dm.heightPixels).split(",");
-                      int w = Integer.parseInt(wh[0]);
-                      int hh = Integer.parseInt(wh[1]);
-
-                      String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-                      ContentValues cv = new ContentValues();
-                      cv.put(MediaStore.Video.Media.DISPLAY_NAME, Cfg.get("prefix") + "_" + stamp + ".mp4");
-                      cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
-                      cv.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/" + Cfg.get("folder"));
-                      uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
-                      pfd = getContentResolver().openFileDescriptor(uri, "rw");
-
-                      AudioRecord ar = null;
-                      String am = Cfg.get("audio");
-                      if (!"off".equals(am) && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                              == PackageManager.PERMISSION_GRANTED) {
-                          ar = makeAudio(am);
-                      }
-
-                      Surface sf = Native.start(pfd.getFd(), w, hh, ar != null);
-                      if (sf == null) {
-                          if (ar != null) ar.release();
-                          throw new RuntimeException("encoder gagal (cek codec/bitrate)");
-                      }
-                      vd = mp.createVirtualDisplay("rec", w, hh, dm.densityDpi,
-                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, sf, null, null);
-                      running = true;
-                      if (ar != null) startAudio(ar);
-                      tile();
-                  } catch (Exception e) {
-                      fail(e);
-                  }
-              }
-
-              @Override
-              public void onDestroy() {
-                  h.removeCallbacksAndMessages(null);
-                  running = false;
-                  pending = false;
-                  audioRun = false;
-                  if (audioThread != null) {
-                      try { audioThread.join(1500); } catch (Exception e) { }
-                      audioThread = null;
-                  }
-                  if (vd != null) { vd.release(); vd = null; }
-                  Native.stop();
-                  if (mp != null) { MediaProjection p = mp; mp = null; p.stop(); }
-                  try { if (pfd != null) pfd.close(); } catch (Exception e) { }
-                  tile();
-                  super.onDestroy();
-              }
-          }
-          EOF
-
-          cat > proj/app/src/main/java/com/vizko/rec/RecTile.java <<'EOF'
-          package com.vizko.rec;
-
-          import android.app.PendingIntent;
-          import android.content.Intent;
-          import android.os.Build;
-          import android.service.quicksettings.Tile;
-          import android.service.quicksettings.TileService;
-
-          public class RecTile extends TileService {
-              @Override
-              public void onStartListening() { refresh(); }
-
-              void refresh() {
-                  Tile t = getQsTile();
-                  if (t == null) return;
-                  t.setState(RecService.active() ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
-                  t.setLabel(RecService.active() ? "Stop Rec" : "Rec");
-                  t.updateTile();
-              }
-
-              @Override
-              public void onClick() {
-                  if (RecService.active()) {
-                      stopService(new Intent(this, RecService.class));
-                      return;
-                  }
-                  Intent i = new Intent(this, CaptureActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                  if (Build.VERSION.SDK_INT >= 34) {
-                      startActivityAndCollapse(PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE));
-                  } else {
-                      startActivityAndCollapse(i);
-                  }
-              }
-          }
-          EOF
-
-          cat > proj/app/src/main/java/com/vizko/rec/CaptureActivity.java <<'EOF'
-          package com.vizko.rec;
-
-          import android.app.Activity;
-          import android.content.Intent;
-          import android.media.projection.MediaProjectionManager;
-          import android.os.Bundle;
-
-          public class CaptureActivity extends Activity {
-              @Override
-              protected void onCreate(Bundle b) {
-                  super.onCreate(b);
-                  Cfg.init(this);
-                  MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-                  startActivityForResult(m.createScreenCaptureIntent(), 100);
-              }
-
-              @Override
-              protected void onActivityResult(int req, int res, Intent data) {
-                  if (req == 100 && res == RESULT_OK) {
-                      Intent i = new Intent(this, RecService.class);
-                      i.putExtra("code", res);
-                      i.putExtra("data", data);
-                      startForegroundService(i);
-                  }
-                  finish();
-              }
-          }
-          EOF
-
-      - name: Tulis kode Rust (Cargo + config + FFI)
+      # ------------------------------------------------------------------
+      # Rust: config, jni, mux, engine. Tanpa crate pihak ketiga.
+      # ------------------------------------------------------------------
+      - name: Tulis kode Rust (Cargo, config, ffi, jni)
         run: |
           cat > proj/rust/Cargo.toml <<'EOF'
           [package]
           name = "vizkorec"
-          version = "0.2.0"
+          version = "0.3.0"
           edition = "2018"
 
           [lib]
@@ -728,8 +786,10 @@ jobs:
           EOF
 
           cat > proj/rust/src/config.rs <<'EOF'
-          // Semua pengaturan disimpan, divalidasi, dan dibatasi di sisi Rust.
-          // Java hanya menampilkan dan mengirim "kunci=nilai".
+          //! Pengaturan: disimpan, divalidasi, dan dibatasi di Rust.
+          //! Java hanya menampilkan dan mengirim baris "kunci=nilai".
+
+          use std::sync::Mutex;
 
           #[derive(Clone)]
           pub struct Config {
@@ -746,6 +806,7 @@ jobs:
               pub countdown: i32,
               pub folder: String,
               pub prefix: String,
+              pub eco: bool,
           }
 
           fn num(v: &str, lo: i32, hi: i32, d: i32) -> i32 {
@@ -769,15 +830,19 @@ jobs:
               }
           }
 
+          fn align16(v: f64) -> i32 {
+              (((v as i32) / 16) * 16).max(16)
+          }
+
           impl Config {
               pub fn new() -> Config {
                   Config {
-                      shortside: 720,
+                      shortside: 540,
                       fps: 30,
-                      vkbps: 4000,
+                      vkbps: 2500,
                       vmode: 1,
                       hevc: false,
-                      iframe: 1,
+                      iframe: 2,
                       audio: 0,
                       akbps: 128,
                       arate: 44100,
@@ -785,6 +850,7 @@ jobs:
                       countdown: 0,
                       folder: "VizkoRec".to_string(),
                       prefix: "rec".to_string(),
+                      eco: true,
                   }
               }
 
@@ -815,6 +881,7 @@ jobs:
                       "countdown" => self.countdown = num(v, 0, 10, self.countdown),
                       "folder" => self.folder = clean(v, "VizkoRec"),
                       "prefix" => self.prefix = clean(v, "rec"),
+                      "perf" => self.eco = v.trim() != "normal",
                       _ => {}
                   }
               }
@@ -831,7 +898,7 @@ jobs:
                       _ => "off",
                   };
                   format!(
-                      "shortside={}\nfps={}\nvkbps={}\nvmode={}\ncodec={}\niframe={}\naudio={}\nakbps={}\narate={}\nach={}\ncountdown={}\nfolder={}\nprefix={}\n",
+                      "shortside={}\nfps={}\nvkbps={}\nvmode={}\ncodec={}\niframe={}\naudio={}\nakbps={}\narate={}\nach={}\ncountdown={}\nfolder={}\nprefix={}\nperf={}\n",
                       self.shortside,
                       self.fps,
                       self.vkbps,
@@ -844,14 +911,67 @@ jobs:
                       self.ach,
                       self.countdown,
                       self.folder,
-                      self.prefix
+                      self.prefix,
+                      if self.eco { "eco" } else { "normal" }
                   )
+              }
+
+              /// Ukuran output: turunkan sisi pendek ke `shortside`, lalu rapatkan ke kelipatan 16.
+              pub fn output_size(&self, rw: i32, rh: i32) -> (i32, i32) {
+                  let (mut w, mut h) = (rw as f64, rh as f64);
+                  let short = w.min(h);
+                  if self.shortside > 0 && short > self.shortside as f64 {
+                      let s = self.shortside as f64 / short;
+                      w *= s;
+                      h *= s;
+                  }
+                  (align16(w), align16(h))
+              }
+          }
+
+          // ---------- state global + penyimpanan file ----------
+
+          static CFG: Mutex<Option<Config>> = Mutex::new(None);
+          static DIR: Mutex<Option<String>> = Mutex::new(None);
+
+          fn parse_into(c: &mut Config, text: &str) {
+              for line in text.lines() {
+                  if let Some((k, v)) = line.split_once('=') {
+                      c.set(k.trim(), v);
+                  }
+              }
+          }
+
+          pub fn load(dir: &str) {
+              *DIR.lock().unwrap() = Some(dir.to_string());
+              let mut c = Config::new();
+              if let Ok(t) = std::fs::read_to_string(format!("{}/config.txt", dir)) {
+                  parse_into(&mut c, &t);
+              }
+              *CFG.lock().unwrap() = Some(c);
+          }
+
+          pub fn current() -> Config {
+              let mut g = CFG.lock().unwrap();
+              g.get_or_insert_with(Config::new).clone()
+          }
+
+          pub fn apply(text: &str) {
+              {
+                  let mut g = CFG.lock().unwrap();
+                  parse_into(g.get_or_insert_with(Config::new), text);
+              }
+              let dir = DIR.lock().unwrap().clone();
+              if let Some(d) = dir {
+                  let _ = std::fs::write(format!("{}/config.txt", d), current().to_text());
               }
           }
           EOF
 
           cat > proj/rust/src/ffi.rs <<'EOF'
-          // Deklarasi langsung ke NDK (libmediandk + libandroid). Tanpa crate pihak ketiga.
+          //! Binding langsung ke NDK (libmediandk, libandroid, libc).
+
+          use std::ffi::CString;
           use std::os::raw::{c_char, c_long, c_void};
 
           pub type P = *mut c_void;
@@ -907,102 +1027,87 @@ jobs:
               pub fn ANativeWindow_toSurface(env: P, win: P) -> P;
               pub fn ANativeWindow_release(win: P);
           }
-          EOF
 
-      - name: Tulis kode Rust (engine rekam)
-        run: |
-          cat > proj/rust/src/lib.rs <<'EOF'
-          mod config;
-          mod ffi;
-
-          use config::Config;
-          use ffi::*;
-          use std::ffi::{CStr, CString};
-          use std::os::raw::c_char;
-          use std::ptr::null_mut;
-          use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-          use std::sync::Mutex;
-          use std::thread::{self, JoinHandle};
-          use std::time::{Duration, Instant};
-
-          // ---------- JNI helper (tabel fungsi JNI, indeks sesuai jni.h) ----------
-          type Env = *mut *const usize;
-
-          unsafe fn jfn(env: Env, idx: usize) -> usize {
-              *(*env).add(idx)
+          extern "C" {
+              pub fn setpriority(which: i32, who: u32, prio: i32) -> i32;
           }
 
-          unsafe fn get_str(env: Env, s: P) -> String {
-              if s.is_null() {
-                  return String::new();
-              }
-              let f: unsafe extern "system" fn(Env, P, *mut u8) -> *const c_char =
-                  std::mem::transmute(jfn(env, 169)); // GetStringUTFChars
-              let p = f(env, s, null_mut());
-              if p.is_null() {
-                  return String::new();
-              }
-              let r = CStr::from_ptr(p).to_string_lossy().into_owned();
-              let rel: unsafe extern "system" fn(Env, P, *const c_char) =
-                  std::mem::transmute(jfn(env, 170)); // ReleaseStringUTFChars
-              rel(env, s, p);
-              r
+          pub fn cs(s: &str) -> CString {
+              CString::new(s).unwrap_or_default()
           }
 
-          unsafe fn new_str(env: Env, s: &str) -> P {
-              let c = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
-              let f: unsafe extern "system" fn(Env, *const c_char) -> P =
-                  std::mem::transmute(jfn(env, 167)); // NewStringUTF
-              f(env, c.as_ptr())
-          }
-
-          fn cs(s: &str) -> CString {
-              CString::new(s).unwrap()
-          }
-
-          unsafe fn set_s(f: P, k: &str, v: &str) {
+          pub unsafe fn set_s(f: P, k: &str, v: &str) {
               AMediaFormat_setString(f, cs(k).as_ptr(), cs(v).as_ptr());
           }
 
-          unsafe fn set_i(f: P, k: &str, v: i32) {
+          pub unsafe fn set_i(f: P, k: &str, v: i32) {
               AMediaFormat_setInt32(f, cs(k).as_ptr(), v);
           }
+          EOF
 
-          // ---------- state global ----------
-          static CFG: Mutex<Option<Config>> = Mutex::new(None);
-          static DIR: Mutex<Option<String>> = Mutex::new(None);
-          static STOP: AtomicBool = AtomicBool::new(false);
-          static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-          static BYTES: AtomicU64 = AtomicU64::new(0);
-          static DUR_US: AtomicI64 = AtomicI64::new(0);
+          cat > proj/rust/src/jni.rs <<'EOF'
+          //! Pembantu JNI minimal lewat tabel fungsi (indeks sesuai jni.h).
 
-          struct ACtx {
-              codec: P,
-              rate: i64,
-              ch: i64,
-              t0: i64,
-              frames: i64,
+          use crate::ffi::{cs, P};
+          use std::ffi::CStr;
+          use std::os::raw::c_char;
+          use std::ptr::null_mut;
+
+          pub type Env = *mut *const usize;
+
+          unsafe fn func(env: Env, idx: usize) -> usize {
+              *(*env).add(idx)
           }
-          unsafe impl Send for ACtx {}
-          static AUDIO: Mutex<Option<ACtx>> = Mutex::new(None);
 
-          fn cfg() -> Config {
-              let mut g = CFG.lock().unwrap();
-              if g.is_none() {
-                  *g = Some(Config::new());
+          /// Java String -> Rust String (GetStringUTFChars).
+          pub unsafe fn get_str(env: Env, s: P) -> String {
+              if s.is_null() {
+                  return String::new();
               }
-              g.as_ref().unwrap().clone()
-          }
-
-          fn save() {
-              let d = DIR.lock().unwrap().clone();
-              if let Some(d) = d {
-                  let _ = std::fs::write(format!("{}/config.txt", d), cfg().to_text());
+              let get: unsafe extern "system" fn(Env, P, *mut u8) -> *const c_char =
+                  std::mem::transmute(func(env, 169));
+              let p = get(env, s, null_mut());
+              if p.is_null() {
+                  return String::new();
               }
+              let out = CStr::from_ptr(p).to_string_lossy().into_owned();
+              let release: unsafe extern "system" fn(Env, P, *const c_char) =
+                  std::mem::transmute(func(env, 170));
+              release(env, s, p);
+              out
           }
 
-          // ---------- muxer + antrean sampel ----------
-          struct St {
+          /// Rust &str -> Java String (NewStringUTF).
+          pub unsafe fn new_str(env: Env, s: &str) -> P {
+              let f: unsafe extern "system" fn(Env, *const c_char) -> P =
+                  std::mem::transmute(func(env, 167));
+              f(env, cs(s).as_ptr())
+          }
+
+          /// Salin `len` byte dari byte[] Java ke `out` (GetByteArrayRegion).
+          pub unsafe fn read_bytes(env: Env, arr: P, len: i32, out: *mut u8) {
+              let f: unsafe extern "system" fn(Env, P, i32, i32, *mut i8) =
+                  std::mem::transmute(func(env, 200));
+              f(env, arr, 0, len, out as *mut i8);
+          }
+          EOF
+
+      - name: Tulis kode Rust (mux, engine, JNI exports)
+        run: |
+          cat > proj/rust/src/mux.rs <<'EOF'
+          //! Muxer MP4. Sampel ditahan sebentar sampai semua track siap, lalu ditulis
+          //! dengan timestamp yang dinormalkan (mulai dari 0, naik terus per track).
+
+          use crate::ffi::*;
+          use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+          pub static BYTES: AtomicU64 = AtomicU64::new(0);
+          pub static DUR_US: AtomicI64 = AtomicI64::new(0);
+
+          pub const VIDEO: usize = 0;
+          pub const AUDIO: usize = 1;
+
+          pub struct Mux {
               muxer: P,
               track: [isize; 2],
               started: bool,
@@ -1012,17 +1117,58 @@ jobs:
               last: [i64; 2],
           }
 
-          impl St {
-              unsafe fn on_format(&mut self, kind: usize, codec: P) {
+          impl Mux {
+              pub fn new(muxer: P, want_audio: bool) -> Mux {
+                  Mux {
+                      muxer,
+                      track: [-1, -1],
+                      started: false,
+                      want_audio,
+                      pending: Vec::new(),
+                      base: -1,
+                      last: [-1, -1],
+                  }
+              }
+
+              /// Video sudah siap, tapi audio belum kunjung datang.
+              pub fn waiting_audio(&self) -> bool {
+                  !self.started && self.want_audio && self.track[VIDEO] >= 0 && self.track[AUDIO] < 0
+              }
+
+              pub unsafe fn stop_waiting_audio(&mut self) {
+                  self.want_audio = false;
+                  self.begin();
+              }
+
+              pub unsafe fn on_format(&mut self, kind: usize, codec: P) {
                   if self.started {
                       return;
                   }
                   let f = AMediaCodec_getOutputFormat(codec);
                   self.track[kind] = AMediaMuxer_addTrack(self.muxer, f);
                   AMediaFormat_delete(f);
-                  if self.track[0] >= 0 && (!self.want_audio || self.track[1] >= 0) {
+                  if self.track[VIDEO] >= 0 && (!self.want_audio || self.track[AUDIO] >= 0) {
                       self.begin();
                   }
+              }
+
+              pub unsafe fn sample(&mut self, kind: usize, buf: *const u8, i: Info) {
+                  let p = buf.add(i.offset as usize);
+                  if self.started {
+                      if self.track[kind] >= 0 {
+                          self.write(kind, p, i.size, i.pts, i.flags);
+                      }
+                  } else if self.pending.len() < 2000 {
+                      let v = std::slice::from_raw_parts(p, i.size as usize).to_vec();
+                      self.pending.push((kind, v, i));
+                  }
+              }
+
+              pub unsafe fn finish(&mut self) {
+                  if self.started {
+                      AMediaMuxer_stop(self.muxer);
+                  }
+                  AMediaMuxer_delete(self.muxer);
               }
 
               unsafe fn begin(&mut self) {
@@ -1032,67 +1178,162 @@ jobs:
                   AMediaMuxer_start(self.muxer);
                   self.started = true;
                   self.base = self.pending.iter().map(|x| x.2.pts).min().unwrap_or(-1);
-                  let items = std::mem::take(&mut self.pending);
-                  for (k, d, i) in items {
+                  for (k, d, i) in std::mem::take(&mut self.pending) {
                       if self.track[k] >= 0 {
                           self.write(k, d.as_ptr(), d.len() as i32, i.pts, i.flags);
                       }
                   }
               }
 
-              unsafe fn write(&mut self, k: usize, p: *const u8, size: i32, pts: i64, flags: u32) {
+              unsafe fn write(&mut self, kind: usize, p: *const u8, size: i32, pts: i64, flags: u32) {
                   if self.base < 0 {
                       self.base = pts;
                   }
-                  let mut t = pts - self.base;
-                  if t < 0 {
-                      t = 0;
+                  let mut t = (pts - self.base).max(0);
+                  if t <= self.last[kind] {
+                      t = self.last[kind] + 1;
                   }
-                  if t <= self.last[k] {
-                      t = self.last[k] + 1;
-                  }
-                  self.last[k] = t;
-                  let inf = Info { offset: 0, size, pts: t, flags: flags & 1 };
-                  AMediaMuxer_writeSampleData(self.muxer, self.track[k] as usize, p, &inf);
+                  self.last[kind] = t;
+                  let info = Info { offset: 0, size, pts: t, flags: flags & 1 };
+                  AMediaMuxer_writeSampleData(self.muxer, self.track[kind] as usize, p, &info);
                   BYTES.fetch_add(size as u64, Ordering::Relaxed);
-                  if k == 0 {
+                  if kind == VIDEO {
                       DUR_US.store(t, Ordering::Relaxed);
                   }
               }
+          }
+          EOF
 
-              unsafe fn sample(&mut self, k: usize, buf: *const u8, i: Info) {
-                  let p = buf.add(i.offset as usize);
-                  if self.started {
-                      if self.track[k] >= 0 {
-                          self.write(k, p, i.size, i.pts, i.flags);
-                      }
-                  } else if self.pending.len() < 2000 {
-                      let v = std::slice::from_raw_parts(p, i.size as usize).to_vec();
-                      self.pending.push((k, v, i));
-                  }
+          cat > proj/rust/src/engine.rs <<'EOF'
+          //! Mesin rekam: encoder video (surface), encoder AAC, dan satu thread pekerja
+          //! berprioritas rendah yang menguras output ke muxer.
+
+          use crate::config::{self, Config};
+          use crate::ffi::*;
+          use crate::jni::{self, Env};
+          use crate::mux::{self, Mux, BYTES, DUR_US};
+          use std::ptr::null_mut;
+          use std::sync::atomic::{AtomicBool, Ordering};
+          use std::sync::Mutex;
+          use std::thread::{self, JoinHandle};
+          use std::time::{Duration, Instant};
+
+          static STOP: AtomicBool = AtomicBool::new(false);
+          static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+          /// Jalur masuk audio dari Java (PCM 16-bit) ke encoder AAC.
+          struct AudioIn {
+              codec: P,
+              rate: i64,
+              ch: i64,
+              t0: i64,
+              frames: i64,
+              buf: Vec<u8>,
+          }
+          unsafe impl Send for AudioIn {}
+          static AUDIO_IN: Mutex<Option<AudioIn>> = Mutex::new(None);
+
+          struct Ctx {
+              codec: P,
+              acodec: P,
+              muxer: P,
+              win: P,
+          }
+          unsafe impl Send for Ctx {}
+
+          #[derive(PartialEq)]
+          enum Pull {
+              Idle,
+              Busy,
+              Eos,
+          }
+
+          unsafe fn close_codec(c: P) {
+              AMediaCodec_stop(c);
+              AMediaCodec_delete(c);
+          }
+
+          unsafe fn open_video(c: &Config, w: i32, h: i32) -> Option<(P, P)> {
+              let mut mime = if c.hevc { "video/hevc" } else { "video/avc" };
+              let mut codec = AMediaCodec_createEncoderByType(cs(mime).as_ptr());
+              if codec.is_null() && c.hevc {
+                  mime = "video/avc";
+                  codec = AMediaCodec_createEncoderByType(cs(mime).as_ptr());
+              }
+              if codec.is_null() {
+                  return None;
+              }
+              let fmt = AMediaFormat_new();
+              set_s(fmt, "mime", mime);
+              set_i(fmt, "width", w);
+              set_i(fmt, "height", h);
+              set_i(fmt, "bitrate", c.vkbps * 1000);
+              set_i(fmt, "bitrate-mode", c.vmode);
+              set_i(fmt, "frame-rate", c.fps);
+              set_i(fmt, "i-frame-interval", c.iframe);
+              set_i(fmt, "color-format", 0x7F000789);
+              set_i(fmt, "max-fps-to-encoder", c.fps);
+              if c.eco {
+                  set_i(fmt, "priority", 1);
+              }
+              let st = AMediaCodec_configure(codec, fmt, null_mut(), null_mut(), 1);
+              AMediaFormat_delete(fmt);
+
+              let mut win: P = null_mut();
+              if st != 0
+                  || AMediaCodec_createInputSurface(codec, &mut win) != 0
+                  || AMediaCodec_start(codec) != 0
+              {
+                  AMediaCodec_delete(codec);
+                  return None;
+              }
+              Some((codec, win))
+          }
+
+          /// Encoder AAC-LC; null jika perangkat menolak.
+          unsafe fn open_audio(c: &Config) -> P {
+              let a = AMediaCodec_createEncoderByType(cs("audio/mp4a-latm").as_ptr());
+              if a.is_null() {
+                  return null_mut();
+              }
+              let fmt = AMediaFormat_new();
+              set_s(fmt, "mime", "audio/mp4a-latm");
+              set_i(fmt, "sample-rate", c.arate);
+              set_i(fmt, "channel-count", c.ach);
+              set_i(fmt, "bitrate", c.akbps * 1000);
+              set_i(fmt, "aac-profile", 2);
+              set_i(fmt, "max-input-size", 16384);
+              let ok = AMediaCodec_configure(a, fmt, null_mut(), null_mut(), 1) == 0
+                  && AMediaCodec_start(a) == 0;
+              AMediaFormat_delete(fmt);
+              if ok {
+                  a
+              } else {
+                  AMediaCodec_delete(a);
+                  null_mut()
               }
           }
 
-          // 0 = tidak ada data, 1 = ada kemajuan, 2 = EOS
-          unsafe fn pull(codec: P, kind: usize, timeout: i64, st: &mut St) -> i32 {
+          unsafe fn pull(codec: P, kind: usize, timeout_us: i64, mx: &mut Mux) -> Pull {
               let mut info = Info { offset: 0, size: 0, pts: 0, flags: 0 };
-              let i = AMediaCodec_dequeueOutputBuffer(codec, &mut info, timeout);
+              let i = AMediaCodec_dequeueOutputBuffer(codec, &mut info, timeout_us);
               if i >= 0 {
-                  let mut sz: usize = 0;
-                  let buf = AMediaCodec_getOutputBuffer(codec, i as usize, &mut sz);
+                  let mut size: usize = 0;
+                  let buf = AMediaCodec_getOutputBuffer(codec, i as usize, &mut size);
                   if !buf.is_null() && info.size > 0 && (info.flags & 2) == 0 {
-                      st.sample(kind, buf, info);
+                      mx.sample(kind, buf, info);
                   }
                   AMediaCodec_releaseOutputBuffer(codec, i as usize, false);
                   if (info.flags & 4) != 0 {
-                      return 2;
+                      Pull::Eos
+                  } else {
+                      Pull::Busy
                   }
-                  1
               } else if i == -2 {
-                  st.on_format(kind, codec);
-                  1
+                  mx.on_format(kind, codec);
+                  Pull::Busy
               } else {
-                  0
+                  Pull::Idle
               }
           }
 
@@ -1106,70 +1347,53 @@ jobs:
               }
           }
 
-          struct Ctx {
-              codec: P,
-              acodec: P,
-              muxer: P,
-              win: P,
-          }
-          unsafe impl Send for Ctx {}
-
           unsafe fn run(c: Ctx) {
+              setpriority(0, 0, 10); // thread ini tidak boleh mengganggu app yang direkam
               let t0 = Instant::now();
-              let mut st = St {
-                  muxer: c.muxer,
-                  track: [-1, -1],
-                  started: false,
-                  want_audio: !c.acodec.is_null(),
-                  pending: Vec::new(),
-                  base: -1,
-                  last: [-1, -1],
-              };
-              let mut v_eos = false;
-              let mut a_eos = c.acodec.is_null();
-              let mut stopping = false;
-              let mut waits = 0;
-              let vt: i64 = if c.acodec.is_null() { 10_000 } else { 0 };
+              let has_audio = !c.acodec.is_null();
+              let mut mx = Mux::new(c.muxer, has_audio);
+              let (mut v_eos, mut a_eos) = (false, !has_audio);
+              let (mut stopping, mut waits) = (false, 0);
+              // tunggu frame dengan blocking: tidak ada polling sia-sia
+              let video_wait: i64 = if has_audio { 10_000 } else { 30_000 };
 
               loop {
-                  if STOP.load(Ordering::SeqCst) && !stopping {
+                  if !stopping && STOP.load(Ordering::SeqCst) {
                       stopping = true;
                       AMediaCodec_signalEndOfInputStream(c.codec);
-                      if !c.acodec.is_null() {
+                      if has_audio {
                           audio_eos(c.acodec);
                       }
                   }
+
                   let mut busy = false;
                   if !v_eos {
-                      let r = pull(c.codec, 0, vt, &mut st);
-                      if r == 2 {
-                          v_eos = true;
-                      }
-                      if r > 0 {
-                          busy = true;
+                      match pull(c.codec, mux::VIDEO, video_wait, &mut mx) {
+                          Pull::Eos => {
+                              v_eos = true;
+                              busy = true;
+                          }
+                          Pull::Busy => busy = true,
+                          Pull::Idle => {}
                       }
                   }
                   if !a_eos {
-                      let r = pull(c.acodec, 1, 0, &mut st);
-                      if r == 2 {
-                          a_eos = true;
-                      }
-                      if r > 0 {
-                          busy = true;
+                      match pull(c.acodec, mux::AUDIO, 0, &mut mx) {
+                          Pull::Eos => {
+                              a_eos = true;
+                              busy = true;
+                          }
+                          Pull::Busy => busy = true,
+                          Pull::Idle => {}
                       }
                   }
                   if v_eos && a_eos {
                       break;
                   }
-                  // audio diminta tapi tidak pernah datang: lanjut tanpa audio
-                  if !st.started
-                      && st.want_audio
-                      && st.track[0] >= 0
-                      && st.track[1] < 0
-                      && t0.elapsed().as_secs() >= 3
-                  {
-                      st.want_audio = false;
-                      st.begin();
+
+                  // audio diminta tapi tak pernah datang: lanjut tanpa audio
+                  if mx.waiting_audio() && t0.elapsed() >= Duration::from_secs(3) {
+                      mx.stop_waiting_audio();
                   }
                   if stopping {
                       if busy {
@@ -1181,76 +1405,158 @@ jobs:
                           }
                       }
                   }
-                  if !busy && vt == 0 {
+                  if !busy && v_eos {
                       thread::sleep(Duration::from_millis(5));
                   }
               }
 
-              AMediaCodec_stop(c.codec);
-              AMediaCodec_delete(c.codec);
-              if !c.acodec.is_null() {
-                  AMediaCodec_stop(c.acodec);
-                  AMediaCodec_delete(c.acodec);
+              close_codec(c.codec);
+              if has_audio {
+                  close_codec(c.acodec);
               }
-              if st.started {
-                  AMediaMuxer_stop(c.muxer);
-              }
-              AMediaMuxer_delete(c.muxer);
+              mx.finish();
               ANativeWindow_release(c.win);
           }
 
-          // ---------- fungsi JNI ----------
+          // ---------- API untuk lapisan JNI ----------
+
+          /// Mulai rekam. Mengembalikan Surface Java untuk VirtualDisplay, atau null jika gagal.
+          pub unsafe fn start(env: Env, fd: i32, w: i32, h: i32, want_audio: bool) -> P {
+              STOP.store(false, Ordering::SeqCst);
+              BYTES.store(0, Ordering::SeqCst);
+              DUR_US.store(0, Ordering::SeqCst);
+              let cfg = config::current();
+
+              let (codec, win) = match open_video(&cfg, w, h) {
+                  Some(v) => v,
+                  None => return null_mut(),
+              };
+              let acodec = if want_audio && cfg.audio != 0 { open_audio(&cfg) } else { null_mut() };
+
+              let muxer = AMediaMuxer_new(fd, 0);
+              if muxer.is_null() {
+                  close_codec(codec);
+                  if !acodec.is_null() {
+                      close_codec(acodec);
+                  }
+                  ANativeWindow_release(win);
+                  return null_mut();
+              }
+
+              *AUDIO_IN.lock().unwrap() = if acodec.is_null() {
+                  None
+              } else {
+                  Some(AudioIn {
+                      codec: acodec,
+                      rate: cfg.arate as i64,
+                      ch: cfg.ach as i64,
+                      t0: -1,
+                      frames: 0,
+                      buf: Vec::new(),
+                  })
+              };
+
+              let surface = ANativeWindow_toSurface(env as P, win);
+              let ctx = Ctx { codec, acodec, muxer, win };
+              let worker = thread::spawn(move || unsafe { run(ctx) });
+              *WORKER.lock().unwrap() = Some(worker);
+              surface
+          }
+
+          /// Terima PCM dari Java. Timestamp dihitung dari jumlah sampel (bebas jitter);
+          /// `pts_us` hanya dipakai sebagai titik awal pada potongan pertama.
+          pub unsafe fn push_audio(env: Env, data: P, len: i32, pts_us: i64) {
+              if len <= 0 {
+                  return;
+              }
+              let mut g = AUDIO_IN.lock().unwrap();
+              let a = match g.as_mut() {
+                  Some(a) => a,
+                  None => return,
+              };
+              a.buf.resize(len as usize, 0); // buffer dipakai ulang, tanpa alokasi baru
+              jni::read_bytes(env, data, len, a.buf.as_mut_ptr());
+              if a.t0 < 0 {
+                  a.t0 = pts_us;
+              }
+
+              let frame_bytes = (a.ch * 2) as usize;
+              let mut off = 0usize;
+              let mut tries = 0;
+              while off < a.buf.len() {
+                  let i = AMediaCodec_dequeueInputBuffer(a.codec, 10_000);
+                  if i < 0 {
+                      tries += 1;
+                      if tries > 20 {
+                          break;
+                      }
+                      continue;
+                  }
+                  let mut cap: usize = 0;
+                  let p = AMediaCodec_getInputBuffer(a.codec, i as usize, &mut cap);
+                  let mut n = (a.buf.len() - off).min(cap);
+                  n -= n % frame_bytes;
+                  if p.is_null() || n == 0 {
+                      AMediaCodec_queueInputBuffer(a.codec, i as usize, 0, 0, 0, 0);
+                      break;
+                  }
+                  std::ptr::copy_nonoverlapping(a.buf.as_ptr().add(off), p, n);
+                  let t = a.t0 + a.frames * 1_000_000 / a.rate;
+                  AMediaCodec_queueInputBuffer(a.codec, i as usize, 0, n, t as u64, 0);
+                  a.frames += (n / frame_bytes) as i64;
+                  off += n;
+              }
+          }
+
+          pub fn stats() -> String {
+              format!(
+                  "{},{}",
+                  BYTES.load(Ordering::Relaxed),
+                  DUR_US.load(Ordering::Relaxed) / 1000
+              )
+          }
+
+          pub fn stop() {
+              *AUDIO_IN.lock().unwrap() = None; // tutup jalur audio dulu
+              STOP.store(true, Ordering::SeqCst);
+              let worker = WORKER.lock().unwrap().take();
+              if let Some(w) = worker {
+                  let _ = w.join();
+              }
+          }
+          EOF
+
+          cat > proj/rust/src/lib.rs <<'EOF'
+          //! VizkoRec: mesin rekam layar Android. Lapisan ini hanya JNI; logika ada di modul lain.
+
+          mod config;
+          mod engine;
+          mod ffi;
+          mod jni;
+          mod mux;
+
+          use ffi::P;
+          use jni::{get_str, new_str, Env};
+
           #[no_mangle]
           pub unsafe extern "system" fn Java_com_vizko_rec_Native_init(env: Env, _c: P, dir: P) {
-              let d = get_str(env, dir);
-              *DIR.lock().unwrap() = Some(d.clone());
-              let mut c = Config::new();
-              if let Ok(t) = std::fs::read_to_string(format!("{}/config.txt", d)) {
-                  for line in t.lines() {
-                      if let Some((k, v)) = line.split_once('=') {
-                          c.set(k.trim(), v);
-                      }
-                  }
-              }
-              *CFG.lock().unwrap() = Some(c);
+              config::load(&get_str(env, dir));
           }
 
           #[no_mangle]
           pub unsafe extern "system" fn Java_com_vizko_rec_Native_getConfig(env: Env, _c: P) -> P {
-              new_str(env, &cfg().to_text())
+              new_str(env, &config::current().to_text())
           }
 
           #[no_mangle]
           pub unsafe extern "system" fn Java_com_vizko_rec_Native_setConfig(env: Env, _c: P, text: P) {
-              let t = get_str(env, text);
-              {
-                  let mut g = CFG.lock().unwrap();
-                  if g.is_none() {
-                      *g = Some(Config::new());
-                  }
-                  let cf = g.as_mut().unwrap();
-                  for line in t.lines() {
-                      if let Some((k, v)) = line.split_once('=') {
-                          cf.set(k.trim(), v);
-                      }
-                  }
-              }
-              save();
+              config::apply(&get_str(env, text));
           }
 
           #[no_mangle]
-          pub unsafe extern "system" fn Java_com_vizko_rec_Native_calcSize(env: Env, _c: P, rw: i32, rh: i32) -> P {
-              let c = cfg();
-              let mut w = rw as f64;
-              let mut h = rh as f64;
-              let short = w.min(h);
-              if c.shortside > 0 && short > c.shortside as f64 {
-                  let s = c.shortside as f64 / short;
-                  w *= s;
-                  h *= s;
-              }
-              let a = |v: f64| -> i32 { ((((v as i32) / 16) * 16).max(16)) };
-              new_str(env, &format!("{},{}", a(w), a(h)))
+          pub unsafe extern "system" fn Java_com_vizko_rec_Native_calcSize(env: Env, _c: P, w: i32, h: i32) -> P {
+              let (ow, oh) = config::current().output_size(w, h);
+              new_str(env, &format!("{},{}", ow, oh))
           }
 
           #[no_mangle]
@@ -1262,91 +1568,7 @@ jobs:
               h: i32,
               audio: u8,
           ) -> P {
-              STOP.store(false, Ordering::SeqCst);
-              BYTES.store(0, Ordering::SeqCst);
-              DUR_US.store(0, Ordering::SeqCst);
-              let c = cfg();
-
-              // video
-              let mut mime = if c.hevc { "video/hevc" } else { "video/avc" };
-              let mut codec = AMediaCodec_createEncoderByType(cs(mime).as_ptr());
-              if codec.is_null() && c.hevc {
-                  mime = "video/avc";
-                  codec = AMediaCodec_createEncoderByType(cs(mime).as_ptr());
-              }
-              if codec.is_null() {
-                  return null_mut();
-              }
-              let fmt = AMediaFormat_new();
-              set_s(fmt, "mime", mime);
-              set_i(fmt, "width", w);
-              set_i(fmt, "height", h);
-              set_i(fmt, "bitrate", c.vkbps * 1000);
-              set_i(fmt, "bitrate-mode", c.vmode);
-              set_i(fmt, "frame-rate", c.fps);
-              set_i(fmt, "i-frame-interval", c.iframe);
-              set_i(fmt, "color-format", 0x7F000789);
-              let st = AMediaCodec_configure(codec, fmt, null_mut(), null_mut(), 1);
-              AMediaFormat_delete(fmt);
-
-              let mut win: P = null_mut();
-              if st != 0
-                  || AMediaCodec_createInputSurface(codec, &mut win) != 0
-                  || AMediaCodec_start(codec) != 0
-              {
-                  AMediaCodec_delete(codec);
-                  return null_mut();
-              }
-
-              // audio (AAC), opsional
-              let mut acodec: P = null_mut();
-              if audio != 0 && c.audio != 0 {
-                  let a = AMediaCodec_createEncoderByType(cs("audio/mp4a-latm").as_ptr());
-                  if !a.is_null() {
-                      let af = AMediaFormat_new();
-                      set_s(af, "mime", "audio/mp4a-latm");
-                      set_i(af, "sample-rate", c.arate);
-                      set_i(af, "channel-count", c.ach);
-                      set_i(af, "bitrate", c.akbps * 1000);
-                      set_i(af, "aac-profile", 2);
-                      set_i(af, "max-input-size", 16384);
-                      if AMediaCodec_configure(a, af, null_mut(), null_mut(), 1) == 0
-                          && AMediaCodec_start(a) == 0
-                      {
-                          acodec = a;
-                      } else {
-                          AMediaCodec_delete(a);
-                      }
-                      AMediaFormat_delete(af);
-                  }
-              }
-
-              let muxer = AMediaMuxer_new(fd, 0);
-              if muxer.is_null() {
-                  AMediaCodec_stop(codec);
-                  AMediaCodec_delete(codec);
-                  if !acodec.is_null() {
-                      AMediaCodec_stop(acodec);
-                      AMediaCodec_delete(acodec);
-                  }
-                  ANativeWindow_release(win);
-                  return null_mut();
-              }
-
-              *AUDIO.lock().unwrap() = if acodec.is_null() {
-                  None
-              } else {
-                  Some(ACtx { codec: acodec, rate: c.arate as i64, ch: c.ach as i64, t0: -1, frames: 0 })
-              };
-
-              let surface = ANativeWindow_toSurface(env as P, win);
-              let ctx = Ctx { codec, acodec, muxer, win };
-              let hd = thread::spawn(move || {
-                  let c = ctx;
-                  unsafe { run(c) };
-              });
-              *WORKER.lock().unwrap() = Some(hd);
-              surface
+              engine::start(env, fd, w, h, audio != 0)
           }
 
           #[no_mangle]
@@ -1357,88 +1579,41 @@ jobs:
               len: i32,
               pts: i64,
           ) {
-              if len <= 0 {
-                  return;
-              }
-              let mut buf = vec![0u8; len as usize];
-              let f: unsafe extern "system" fn(Env, P, i32, i32, *mut i8) =
-                  std::mem::transmute(jfn(env, 200)); // GetByteArrayRegion
-              f(env, data, 0, len, buf.as_mut_ptr() as *mut i8);
-
-              let mut g = AUDIO.lock().unwrap();
-              let a = match g.as_mut() {
-                  Some(a) => a,
-                  None => return,
-              };
-              if a.t0 < 0 {
-                  a.t0 = pts;
-              }
-              let fb = (a.ch * 2) as usize;
-              let mut off = 0usize;
-              let mut tries = 0;
-              while off < buf.len() {
-                  let i = AMediaCodec_dequeueInputBuffer(a.codec, 10_000);
-                  if i < 0 {
-                      tries += 1;
-                      if tries > 20 {
-                          break;
-                      }
-                      continue;
-                  }
-                  let mut cap: usize = 0;
-                  let p = AMediaCodec_getInputBuffer(a.codec, i as usize, &mut cap);
-                  let mut n = (buf.len() - off).min(cap);
-                  n -= n % fb;
-                  if p.is_null() || n == 0 {
-                      AMediaCodec_queueInputBuffer(a.codec, i as usize, 0, 0, 0, 0);
-                      break;
-                  }
-                  std::ptr::copy_nonoverlapping(buf.as_ptr().add(off), p, n);
-                  let t = a.t0 + a.frames * 1_000_000 / a.rate;
-                  AMediaCodec_queueInputBuffer(a.codec, i as usize, 0, n, t as u64, 0);
-                  a.frames += (n / fb) as i64;
-                  off += n;
-              }
+              engine::push_audio(env, data, len, pts);
           }
 
           #[no_mangle]
           pub unsafe extern "system" fn Java_com_vizko_rec_Native_stats(env: Env, _c: P) -> P {
-              let b = BYTES.load(Ordering::Relaxed);
-              let ms = DUR_US.load(Ordering::Relaxed) / 1000;
-              new_str(env, &format!("{},{}", b, ms))
+              new_str(env, &engine::stats())
           }
 
           #[no_mangle]
           pub unsafe extern "system" fn Java_com_vizko_rec_Native_stop(_env: Env, _c: P) {
-              *AUDIO.lock().unwrap() = None;
-              STOP.store(true, Ordering::SeqCst);
-              let h = WORKER.lock().unwrap().take();
-              if let Some(h) = h {
-                  let _ = h.join();
-              }
+              engine::stop();
           }
           EOF
 
-      - name: Build Rust (arm64 + armv7)
+      # ------------------------------------------------------------------
+      # Build: Rust (arm64) lalu APK
+      # ------------------------------------------------------------------
+      - name: Build Rust (arm64)
         run: |
-          rustup target add aarch64-linux-android armv7-linux-androideabi
+          rustup target add aarch64-linux-android
           NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
-          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android26-clang"
-          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$BIN/armv7a-linux-androideabi26-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           cd proj/rust
           cargo build --release --target aarch64-linux-android
-          cargo build --release --target armv7-linux-androideabi
-          mkdir -p ../app/src/main/jniLibs/arm64-v8a ../app/src/main/jniLibs/armeabi-v7a
+          mkdir -p ../app/src/main/jniLibs/arm64-v8a
           cp target/aarch64-linux-android/release/libvizkorec.so ../app/src/main/jniLibs/arm64-v8a/
-          cp target/armv7-linux-androideabi/release/libvizkorec.so ../app/src/main/jniLibs/armeabi-v7a/
 
       - name: Build APK
         run: |
           cd proj
           gradle assembleRelease --no-daemon
 
-      - uses: actions/upload-artifact@v4
+      - name: Rilis APK
+        uses: softprops/action-gh-release@v2
         with:
-          name: VizkoRec-apk
-          path: proj/app/build/outputs/apk/release/*.apk
+          tag_name: v${{ github.run_number }}
+          name: VizkoRec v${{ github.run_number }}
+          files: proj/app/build/outputs/apk/release/*.apk
