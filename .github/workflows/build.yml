@@ -1,0 +1,555 @@
+name: Build VizkoRec
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Tulis project Android (Gradle + Manifest)
+        run: |
+          mkdir -p proj/app/src/main/java/com/vizko/rec proj/rust/src
+
+          cat > proj/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "VizkoRec"
+          include ':app'
+          EOF
+
+          cat > proj/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          cat > proj/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+
+          cat > proj/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.vizko.rec'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.vizko.rec'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.debug
+                  }
+              }
+          }
+          EOF
+
+          cat > proj/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="Vizko Rec"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".RecService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+                  <activity
+                      android:name=".CaptureActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:taskAffinity=""
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+                  <service
+                      android:name=".RecTile"
+                      android:exported="true"
+                      android:label="Rec"
+                      android:icon="@android:drawable/ic_media_play"
+                      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+                      <intent-filter>
+                          <action android:name="android.service.quicksettings.action.QS_TILE" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+      - name: Tulis kode Java (UI tipis + service)
+        run: |
+          cat > proj/app/src/main/java/com/vizko/rec/Native.java <<'EOF'
+          package com.vizko.rec;
+
+          import android.view.Surface;
+
+          public class Native {
+              static { System.loadLibrary("vizkorec"); }
+              public static native Surface start(int fd, int w, int h, int bitrate, int fps);
+              public static native void stop();
+          }
+          EOF
+
+          cat > proj/app/src/main/java/com/vizko/rec/MainActivity.java <<'EOF'
+          package com.vizko.rec;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+
+          public class MainActivity extends Activity {
+              Button btn;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setGravity(Gravity.CENTER);
+                  btn = new Button(this);
+                  l.addView(btn);
+                  setContentView(l);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+                  }
+                  btn.setOnClickListener(v -> {
+                      if (RecService.running) {
+                          stopService(new Intent(this, RecService.class));
+                          btn.postDelayed(this::refresh, 400);
+                      } else {
+                          MediaProjectionManager m =
+                                  (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                          startActivityForResult(m.createScreenCaptureIntent(), 100);
+                      }
+                  });
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refresh();
+              }
+
+              void refresh() {
+                  btn.setText(RecService.running ? "STOP" : "REC");
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 100 && res == RESULT_OK) {
+                      Intent i = new Intent(this, RecService.class);
+                      i.putExtra("code", res);
+                      i.putExtra("data", data);
+                      startForegroundService(i);
+                      btn.postDelayed(this::refresh, 700);
+                  }
+              }
+          }
+          EOF
+
+          cat > proj/app/src/main/java/com/vizko/rec/RecService.java <<'EOF'
+          package com.vizko.rec;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.drawable.Icon;
+          import android.hardware.display.DisplayManager;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.IBinder;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.MediaStore;
+          import android.util.DisplayMetrics;
+          import android.view.Surface;
+          import android.view.WindowManager;
+
+          public class RecService extends Service {
+              static volatile boolean running = false;
+              MediaProjection mp;
+              VirtualDisplay vd;
+              ParcelFileDescriptor pfd;
+
+              @Override
+              public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public int onStartCommand(Intent in, int flags, int startId) {
+                  if (in == null) { stopSelf(); return START_NOT_STICKY; }
+                  if ("STOP".equals(in.getAction())) { stopSelf(); return START_NOT_STICKY; }
+                  if (running) return START_NOT_STICKY;
+
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("rec", "Rec", NotificationManager.IMPORTANCE_LOW));
+                  Intent s = new Intent(this, RecService.class).setAction("STOP");
+                  PendingIntent pi = PendingIntent.getService(this, 0, s, PendingIntent.FLAG_IMMUTABLE);
+                  Notification n = new Notification.Builder(this, "rec")
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .setContentTitle("Merekam layar")
+                          .addAction(new Notification.Action.Builder(
+                                  Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Stop", pi).build())
+                          .build();
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+
+                  try {
+                      MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                      mp = m.getMediaProjection(in.getIntExtra("code", 0), (Intent) in.getParcelableExtra("data"));
+                      mp.registerCallback(new MediaProjection.Callback() {
+                          @Override public void onStop() { stopSelf(); }
+                      }, null);
+
+                      DisplayMetrics dm = new DisplayMetrics();
+                      ((WindowManager) getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
+                      float sc = Math.min(1f, 1280f / Math.max(dm.widthPixels, dm.heightPixels));
+                      int w = ((int) (dm.widthPixels * sc)) / 16 * 16;
+                      int h = ((int) (dm.heightPixels * sc)) / 16 * 16;
+
+                      ContentValues cv = new ContentValues();
+                      cv.put(MediaStore.Video.Media.DISPLAY_NAME, "rec_" + System.currentTimeMillis() + ".mp4");
+                      cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                      cv.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/VizkoRec");
+                      Uri uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
+                      pfd = getContentResolver().openFileDescriptor(uri, "rw");
+
+                      Surface sf = Native.start(pfd.getFd(), w, h, 4000000, 30);
+                      if (sf == null) throw new RuntimeException("encoder gagal");
+                      vd = mp.createVirtualDisplay("rec", w, h, dm.densityDpi,
+                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, sf, null, null);
+                      running = true;
+                      android.service.quicksettings.TileService.requestListeningState(this,
+                              new android.content.ComponentName(this, RecTile.class));
+                  } catch (Exception e) {
+                      stopSelf();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  if (vd != null) { vd.release(); vd = null; }
+                  android.service.quicksettings.TileService.requestListeningState(this,
+                          new android.content.ComponentName(this, RecTile.class));
+                  Native.stop();
+                  if (mp != null) { MediaProjection p = mp; mp = null; p.stop(); }
+                  try { if (pfd != null) pfd.close(); } catch (Exception e) { }
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+      - name: Tulis kode Java (tombol Quick Settings)
+        run: |
+          cat > proj/app/src/main/java/com/vizko/rec/RecTile.java <<'EOF'
+          package com.vizko.rec;
+
+          import android.app.PendingIntent;
+          import android.content.Intent;
+          import android.os.Build;
+          import android.service.quicksettings.Tile;
+          import android.service.quicksettings.TileService;
+
+          public class RecTile extends TileService {
+              @Override
+              public void onStartListening() { refresh(); }
+
+              void refresh() {
+                  Tile t = getQsTile();
+                  if (t == null) return;
+                  t.setState(RecService.running ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+                  t.setLabel(RecService.running ? "Stop Rec" : "Rec");
+                  t.updateTile();
+              }
+
+              @Override
+              public void onClick() {
+                  if (RecService.running) {
+                      stopService(new Intent(this, RecService.class));
+                      return;
+                  }
+                  Intent i = new Intent(this, CaptureActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startActivityAndCollapse(PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE));
+                  } else {
+                      startActivityAndCollapse(i);
+                  }
+              }
+          }
+          EOF
+
+          cat > proj/app/src/main/java/com/vizko/rec/CaptureActivity.java <<'EOF'
+          package com.vizko.rec;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Bundle;
+
+          public class CaptureActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                  startActivityForResult(m.createScreenCaptureIntent(), 100);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == 100 && res == RESULT_OK) {
+                      Intent i = new Intent(this, RecService.class);
+                      i.putExtra("code", res);
+                      i.putExtra("data", data);
+                      startForegroundService(i);
+                  }
+                  finish();
+              }
+          }
+          EOF
+
+      - name: Tulis kode Rust (encoder + muxer native)
+        run: |
+          cat > proj/rust/Cargo.toml <<'EOF'
+          [package]
+          name = "vizkorec"
+          version = "0.1.0"
+          edition = "2018"
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [profile.release]
+          opt-level = "z"
+          lto = true
+          panic = "abort"
+          strip = true
+          codegen-units = 1
+          EOF
+
+          cat > proj/rust/src/lib.rs <<'EOF'
+          use std::ffi::CString;
+          use std::os::raw::{c_char, c_void};
+          use std::ptr::null_mut;
+          use std::sync::atomic::{AtomicBool, Ordering};
+          use std::sync::Mutex;
+          use std::thread::{self, JoinHandle};
+
+          type P = *mut c_void;
+
+          #[repr(C)]
+          #[derive(Clone, Copy)]
+          struct Info {
+              offset: i32,
+              size: i32,
+              pts: i64,
+              flags: u32,
+          }
+
+          #[link(name = "mediandk")]
+          extern "C" {
+              fn AMediaFormat_new() -> P;
+              fn AMediaFormat_delete(f: P) -> i32;
+              fn AMediaFormat_setString(f: P, name: *const c_char, v: *const c_char);
+              fn AMediaFormat_setInt32(f: P, name: *const c_char, v: i32);
+              fn AMediaCodec_createEncoderByType(t: *const c_char) -> P;
+              fn AMediaCodec_configure(c: P, fmt: P, surface: P, crypto: P, flags: u32) -> i32;
+              fn AMediaCodec_createInputSurface(c: P, out: *mut P) -> i32;
+              fn AMediaCodec_start(c: P) -> i32;
+              fn AMediaCodec_stop(c: P) -> i32;
+              fn AMediaCodec_delete(c: P) -> i32;
+              fn AMediaCodec_signalEndOfInputStream(c: P) -> i32;
+              fn AMediaCodec_dequeueOutputBuffer(c: P, info: *mut Info, timeout_us: i64) -> isize;
+              fn AMediaCodec_getOutputBuffer(c: P, idx: usize, size: *mut usize) -> *mut u8;
+              fn AMediaCodec_getOutputFormat(c: P) -> P;
+              fn AMediaCodec_releaseOutputBuffer(c: P, idx: usize, render: bool) -> i32;
+              fn AMediaMuxer_new(fd: i32, format: i32) -> P;
+              fn AMediaMuxer_addTrack(m: P, fmt: P) -> isize;
+              fn AMediaMuxer_start(m: P) -> i32;
+              fn AMediaMuxer_writeSampleData(m: P, track: usize, data: *const u8, info: *const Info) -> i32;
+              fn AMediaMuxer_stop(m: P) -> i32;
+              fn AMediaMuxer_delete(m: P) -> i32;
+          }
+
+          #[link(name = "android")]
+          extern "C" {
+              fn ANativeWindow_toSurface(env: P, win: P) -> P;
+              fn ANativeWindow_release(win: P);
+          }
+
+          struct Ctx {
+              codec: P,
+              muxer: P,
+              win: P,
+          }
+          unsafe impl Send for Ctx {}
+
+          static STOP: AtomicBool = AtomicBool::new(false);
+          static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+          fn cs(s: &str) -> CString {
+              CString::new(s).unwrap()
+          }
+
+          unsafe fn run(c: Ctx) {
+              let mut info = Info { offset: 0, size: 0, pts: 0, flags: 0 };
+              let mut track: isize = -1;
+              let mut stopping = false;
+              let mut waits = 0;
+              loop {
+                  if STOP.load(Ordering::SeqCst) && !stopping {
+                      AMediaCodec_signalEndOfInputStream(c.codec);
+                      stopping = true;
+                  }
+                  let i = AMediaCodec_dequeueOutputBuffer(c.codec, &mut info, 10_000);
+                  if i >= 0 {
+                      let mut sz: usize = 0;
+                      let buf = AMediaCodec_getOutputBuffer(c.codec, i as usize, &mut sz);
+                      if !buf.is_null() && info.size > 0 && (info.flags & 2) == 0 && track >= 0 {
+                          AMediaMuxer_writeSampleData(c.muxer, track as usize, buf, &info);
+                      }
+                      AMediaCodec_releaseOutputBuffer(c.codec, i as usize, false);
+                      if (info.flags & 4) != 0 {
+                          break;
+                      }
+                  } else if i == -2 {
+                      let f = AMediaCodec_getOutputFormat(c.codec);
+                      track = AMediaMuxer_addTrack(c.muxer, f);
+                      AMediaMuxer_start(c.muxer);
+                      AMediaFormat_delete(f);
+                  } else if stopping {
+                      waits += 1;
+                      if waits > 300 {
+                          break;
+                      }
+                  }
+              }
+              AMediaCodec_stop(c.codec);
+              AMediaCodec_delete(c.codec);
+              if track >= 0 {
+                  AMediaMuxer_stop(c.muxer);
+              }
+              AMediaMuxer_delete(c.muxer);
+              ANativeWindow_release(c.win);
+          }
+
+          #[no_mangle]
+          pub unsafe extern "system" fn Java_com_vizko_rec_Native_start(
+              env: P,
+              _cls: P,
+              fd: i32,
+              w: i32,
+              h: i32,
+              bitrate: i32,
+              fps: i32,
+          ) -> P {
+              STOP.store(false, Ordering::SeqCst);
+
+              let fmt = AMediaFormat_new();
+              AMediaFormat_setString(fmt, cs("mime").as_ptr(), cs("video/avc").as_ptr());
+              AMediaFormat_setInt32(fmt, cs("width").as_ptr(), w);
+              AMediaFormat_setInt32(fmt, cs("height").as_ptr(), h);
+              AMediaFormat_setInt32(fmt, cs("bitrate").as_ptr(), bitrate);
+              AMediaFormat_setInt32(fmt, cs("frame-rate").as_ptr(), fps);
+              AMediaFormat_setInt32(fmt, cs("i-frame-interval").as_ptr(), 1);
+              AMediaFormat_setInt32(fmt, cs("color-format").as_ptr(), 0x7F000789);
+
+              let codec = AMediaCodec_createEncoderByType(cs("video/avc").as_ptr());
+              if codec.is_null() {
+                  AMediaFormat_delete(fmt);
+                  return null_mut();
+              }
+              let st = AMediaCodec_configure(codec, fmt, null_mut(), null_mut(), 1);
+              AMediaFormat_delete(fmt);
+
+              let mut win: P = null_mut();
+              if st != 0
+                  || AMediaCodec_createInputSurface(codec, &mut win) != 0
+                  || AMediaCodec_start(codec) != 0
+              {
+                  AMediaCodec_delete(codec);
+                  return null_mut();
+              }
+
+              let muxer = AMediaMuxer_new(fd, 0);
+              if muxer.is_null() {
+                  AMediaCodec_stop(codec);
+                  AMediaCodec_delete(codec);
+                  ANativeWindow_release(win);
+                  return null_mut();
+              }
+
+              let surface = ANativeWindow_toSurface(env, win);
+              let ctx = Ctx { codec, muxer, win };
+              let hd = thread::spawn(move || {
+                  let c = ctx;
+                  unsafe { run(c) };
+              });
+              *WORKER.lock().unwrap() = Some(hd);
+              surface
+          }
+
+          #[no_mangle]
+          pub unsafe extern "system" fn Java_com_vizko_rec_Native_stop(_env: P, _cls: P) {
+              STOP.store(true, Ordering::SeqCst);
+              let h = WORKER.lock().unwrap().take();
+              if let Some(h) = h {
+                  let _ = h.join();
+              }
+          }
+          EOF
+
+      - name: Build Rust (arm64 + armv7)
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$BIN/armv7a-linux-androideabi26-clang"
+          cd proj/rust
+          cargo build --release --target aarch64-linux-android
+          cargo build --release --target armv7-linux-androideabi
+          mkdir -p ../app/src/main/jniLibs/arm64-v8a ../app/src/main/jniLibs/armeabi-v7a
+          cp target/aarch64-linux-android/release/libvizkorec.so ../app/src/main/jniLibs/arm64-v8a/
+          cp target/armv7-linux-androideabi/release/libvizkorec.so ../app/src/main/jniLibs/armeabi-v7a/
+
+      - name: Build APK
+        run: |
+          cd proj
+          gradle assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VizkoRec-apk
+          path: proj/app/build/outputs/apk/release/*.apk
